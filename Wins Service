@@ -1,0 +1,122 @@
+local Players = game:GetService("Players")
+local DataStoreService = game:GetService("DataStoreService")
+local RunService = game:GetService("RunService")
+
+local STORE_NAME = "Wins_v1"
+local ATTEMPTS = 4
+local SHUTDOWN_SECONDS = 25
+
+local store = nil
+local okStore = pcall(function()
+	store = DataStoreService:GetDataStore(STORE_NAME)
+end)
+if not okStore then
+	store = nil
+end
+
+local loaded = {}
+local rng = Random.new()
+
+local function keyFor(player: Player)
+	return "Player_" .. player.UserId
+end
+
+local function withRetry(fn)
+	local attempts = RunService:IsStudio() and 1 or ATTEMPTS
+	local ok, result
+	for i = 1, attempts do
+		ok, result = pcall(fn)
+		if ok then
+			return true, result
+		end
+		if i < attempts then
+			task.wait(2 ^ (i - 1) + rng:NextNumber(0, 0.5))
+		end
+	end
+	return false, result
+end
+
+local function save(player: Player)
+	if not store or not loaded[player] then
+		return
+	end
+	local stats = player:FindFirstChild("leaderstats")
+	local wins = stats and stats:FindFirstChild("Wins")
+	if not wins then
+		return
+	end
+	local value = wins.Value
+	local ok, err = withRetry(function()
+		return store:UpdateAsync(keyFor(player), function(old)
+			if typeof(old) == "number" then
+				return math.max(old, value)
+			end
+			return value
+		end)
+	end)
+	if not ok then
+		warn("[WinsLeaderboard] could not save wins for " .. player.Name .. ": " .. tostring(err))
+	end
+end
+
+local function onPlayerAdded(player: Player)
+	local stats = Instance.new("Folder")
+	stats.Name = "leaderstats"
+
+	local wins = Instance.new("IntValue")
+	wins.Name = "Wins"
+	wins.Value = 0
+	wins.Parent = stats
+
+	if store then
+		local ok, value = withRetry(function()
+			return store:GetAsync(keyFor(player))
+		end)
+		if ok then
+			loaded[player] = true
+			if typeof(value) == "number" then
+				wins.Value = value
+			end
+		else
+			warn("[WinsLeaderboard] could not load wins for " .. player.Name .. " (wins will not be saved this session): " .. tostring(value))
+		end
+	end
+
+	if not player.Parent then
+		return
+	end
+
+	wins.Changed:Connect(function()
+		save(player)
+	end)
+
+	stats.Parent = player
+end
+
+Players.PlayerAdded:Connect(onPlayerAdded)
+for _, player in ipairs(Players:GetPlayers()) do
+	task.spawn(onPlayerAdded, player)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+	save(player)
+	loaded[player] = nil
+end)
+
+game:BindToClose(function()
+	if RunService:IsStudio() then
+		return
+	end
+	local pending = 0
+	for _, player in ipairs(Players:GetPlayers()) do
+		pending += 1
+		task.spawn(function()
+			save(player)
+			pending -= 1
+		end)
+	end
+	local t0 = os.clock()
+	while pending > 0 and os.clock() - t0 < SHUTDOWN_SECONDS do
+		task.wait(0.1)
+	end
+end)
