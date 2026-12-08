@@ -1,0 +1,338 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local UpdateStatus = Remotes:WaitForChild("UpdateStatus")
+local StartVoting = Remotes:WaitForChild("StartVoting")
+local CastVote = Remotes:WaitForChild("CastVote")
+local EndVoting = Remotes:WaitForChild("EndVoting")
+
+local MapsFolder = ReplicatedStorage:WaitForChild("Maps")
+local LobbySpawn = Workspace:WaitForChild("LobbySpawn")
+local LavaService = require(script.Parent:WaitForChild("LavaService"))
+
+-- adjust these
+local INTERMISSION_TIME = 15
+local VOTING_TIME = 10
+local MATCH_TIME = 120
+local MIN_PLAYERS = 1
+local COUNTDOWN_TIME = 3
+local WIN_REQUIRES_OPPONENT = true
+
+-- where it spawns
+local MAP_POSITION = Vector3.new(20000, 10, 20000)
+local MAP_POSITION_OVERRIDES = {}
+local STREAM_TIMEOUT = 5
+
+local isMatchInProgress = false
+local activePlayers = {}
+local mapVotes = {}
+local playerVotes = {}
+local currentMapModel = nil
+local votingOpen = false
+
+local function broadcastStatus(message: string)
+	UpdateStatus:FireAllClients(message)
+end
+
+local function placeMap(map: Instance, mapName: string)
+	if not map:IsA("Model") then return end
+
+	local target = MAP_POSITION_OVERRIDES[mapName] or MAP_POSITION
+	local mapBox = map:GetBoundingBox()
+
+	local currentY = mapBox.Position.Y
+	local spawns = map:FindFirstChild("Spawns")
+	if spawns then
+		local sum, count = 0, 0
+		for _, spawnPart in ipairs(spawns:GetChildren()) do
+			if spawnPart:IsA("BasePart") then
+				sum += spawnPart.Position.Y + spawnPart.Size.Y / 2
+				count += 1
+			end
+		end
+		if count > 0 then
+			currentY = sum / count
+		end
+	end
+
+	map:PivotTo(map:GetPivot() + Vector3.new(target.X - mapBox.Position.X, target.Y - currentY, target.Z - mapBox.Position.Z))
+end
+
+local function teleportPlayer(player: Player, targetCFrame: CFrame)
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+
+	if Workspace.StreamingEnabled then
+		pcall(function()
+			player:RequestStreamAroundAsync(targetCFrame.Position, STREAM_TIMEOUT)
+		end)
+	end
+
+	if root.Parent then
+		root.CFrame = targetCFrame
+	end
+end
+
+local function teleportAll(entries, timeout: number)
+	local pending = #entries
+
+	for _, entry in ipairs(entries) do
+		task.spawn(function()
+			local ok, err = pcall(teleportPlayer, entry.player, entry.cframe)
+			if not ok then
+				warn("Teleport failed for " .. entry.player.Name .. ": " .. tostring(err))
+			end
+			pending -= 1
+		end)
+	end
+
+	local waited = 0
+	while pending > 0 and waited < timeout do
+		task.wait(0.1)
+		waited += 0.1
+	end
+end
+
+local function teleportPlayerToLobby(player: Player)
+	teleportPlayer(player, LobbySpawn.CFrame + Vector3.new(0, 3, 0))
+end
+
+Players.PlayerAdded:Connect(function(player)
+	player.CharacterAdded:Connect(function(character)
+		task.wait(0.1)
+		if isMatchInProgress then
+			teleportPlayerToLobby(player)
+		else
+			teleportPlayerToLobby(player)
+		end
+	end)
+end)
+
+-- voting things
+local lastVoteTime = {}
+
+Players.PlayerAdded:Connect(function(player)
+	task.delay(3, function()
+		if votingOpen and player.Parent then
+			StartVoting:FireClient(player, mapVotes, true)
+		end
+	end)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	lastVoteTime[player] = nil
+end)
+
+CastVote.OnServerEvent:Connect(function(player, mapName)
+	if not votingOpen then return end
+	if typeof(mapName) ~= "string" or mapVotes[mapName] == nil then return end
+	if playerVotes[player] == mapName then return end
+
+	local now = os.clock()
+	if now - (lastVoteTime[player] or 0) < 0.05 then return end
+	lastVoteTime[player] = now
+
+	local previousVote = playerVotes[player]
+	if previousVote and mapVotes[previousVote] then
+		mapVotes[previousVote] -= 1
+	end
+
+	playerVotes[player] = mapName
+	mapVotes[mapName] += 1
+
+	StartVoting:FireAllClients(mapVotes, false)
+end)
+
+local function getWinningMap(): string
+	local winningMap = nil
+	local highestVotes = -1
+
+	for mapName, votes in pairs(mapVotes) do
+		if votes > highestVotes then
+			highestVotes = votes
+			winningMap = mapName
+		end
+	end
+
+	return winningMap
+end
+
+-- Main round loop
+while true do
+	while #Players:GetPlayers() < MIN_PLAYERS do
+		broadcastStatus("Waiting for players...")
+		task.wait(2)
+	end
+
+	isMatchInProgress = false
+	for i = INTERMISSION_TIME, 1, -1 do
+		broadcastStatus("Intermission: " .. i .. "s")
+		task.wait(1)
+	end
+
+	local availableMaps = MapsFolder:GetChildren()
+	if #availableMaps == 0 then
+		broadcastStatus("Error: No maps found in ReplicatedStorage.Maps!")
+		task.wait(5)
+		continue
+	end
+
+	table.sort(availableMaps, function() return math.random() > 0.5 end)
+	local voteChoices = {}
+	mapVotes = {}
+	playerVotes = {}
+
+	for i = 1, math.min(3, #availableMaps) do
+		local mapName = availableMaps[i].Name
+		voteChoices[mapName] = 0
+		mapVotes[mapName] = 0
+	end
+
+	votingOpen = true
+	StartVoting:FireAllClients(voteChoices, true)
+
+	for i = VOTING_TIME, 1, -1 do
+		broadcastStatus("Voting for Map: " .. i .. "s")
+		task.wait(1)
+	end
+
+	votingOpen = false
+	local chosenMapName = getWinningMap()
+	EndVoting:FireAllClients()
+	broadcastStatus("Map Chosen: " .. chosenMapName)
+	task.wait(2)
+
+	local mapTemplate = MapsFolder:FindFirstChild(chosenMapName)
+	if not mapTemplate then continue end
+
+	currentMapModel = mapTemplate:Clone()
+	placeMap(currentMapModel, chosenMapName)
+	currentMapModel.Parent = Workspace
+
+	local spawnParts = {}
+	local spawnsFolder = currentMapModel:FindFirstChild("Spawns")
+	if spawnsFolder then
+		for _, child in ipairs(spawnsFolder:GetChildren()) do
+			if child:IsA("BasePart") then
+				table.insert(spawnParts, child)
+			end
+		end
+	end
+
+	if #spawnParts == 0 then
+		broadcastStatus("Error: Map missing Spawns folder!")
+		currentMapModel:Destroy()
+		task.wait(3)
+		continue
+	end
+
+	isMatchInProgress = true
+	workspace:SetAttribute("MatchInProgress", true)
+	activePlayers = {}
+	local teleportEntries = {}
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player.Character and player.Character:FindFirstChild("Humanoid") and player.Character.Humanoid.Health > 0 then
+			table.insert(activePlayers, player)
+			player:SetAttribute("InRound", true)
+
+			local randomSpawn = spawnParts[math.random(1, #spawnParts)]
+			local spawnTop = randomSpawn.Position + Vector3.new(0, randomSpawn.Size.Y / 2 + 3, 0)
+			player.Character.HumanoidRootPart.Anchored = true
+			table.insert(teleportEntries, { player = player, cframe = CFrame.new(spawnTop) })
+
+			player.Character.Humanoid.Died:Once(function()
+				local index = table.find(activePlayers, player)
+				if index then
+					table.remove(activePlayers, index)
+				end
+				player:SetAttribute("InRound", false)
+			end)
+		end
+	end
+
+	teleportAll(teleportEntries, STREAM_TIMEOUT + 3)
+
+	local startingCount = #activePlayers
+	local frozenRoots = {}
+	for _, player in ipairs(activePlayers) do
+		local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+		if root then
+			root.Anchored = true
+			table.insert(frozenRoots, root)
+		end
+	end
+
+	for i = COUNTDOWN_TIME, 1, -1 do
+		broadcastStatus("Get Ready: " .. i)
+		task.wait(1)
+	end
+	broadcastStatus("GO!")
+
+	for _, root in ipairs(frozenRoots) do
+		if root.Parent then
+			root.Anchored = false
+		end
+	end
+	task.wait(0.8)
+
+	LavaService.start(currentMapModel, function() return activePlayers end, MATCH_TIME)
+
+	local timeRemaining = MATCH_TIME
+	local minAlive = (startingCount >= 2) and 1 or 0
+	while timeRemaining > 0 and #activePlayers > minAlive do
+		broadcastStatus("Game in Progress: " .. timeRemaining .. "s | " .. #activePlayers .. " Players Left")
+
+		for i = #activePlayers, 1, -1 do
+			if not activePlayers[i] or not activePlayers[i].Parent then
+				table.remove(activePlayers, i)
+			end
+		end
+
+		task.wait(1)
+		timeRemaining -= 1
+	end
+
+	LavaService.freeze()
+
+	if #activePlayers == 1 then
+		local winner = activePlayers[1]
+		broadcastStatus("Winner: " .. winner.DisplayName .. "!")
+
+		if winner.Parent and (not WIN_REQUIRES_OPPONENT or startingCount >= 2) then
+			local stats = winner:FindFirstChild("leaderstats")
+			local wins = stats and stats:FindFirstChild("Wins")
+			if wins then
+				wins.Value += 1
+			end
+		end
+	elseif #activePlayers == 0 then
+		broadcastStatus("Draw! Nobody survived.")
+	else
+		broadcastStatus("Time's Up! Multiple survivors remaining.")
+	end
+
+	task.wait(4)
+
+	local lobbyEntries = {}
+	workspace:SetAttribute("MatchInProgress", false)
+	for _, player in ipairs(Players:GetPlayers()) do
+		player:SetAttribute("InRound", false)
+	end
+	for _, player in ipairs(Players:GetPlayers()) do
+		table.insert(lobbyEntries, { player = player, cframe = LobbySpawn.CFrame + Vector3.new(0, 3, 0) })
+	end
+	teleportAll(lobbyEntries, STREAM_TIMEOUT + 3)
+	LavaService.stop()
+
+	if currentMapModel then
+		currentMapModel:Destroy()
+		currentMapModel = nil
+	end
+
+	broadcastStatus("Returning to lobby...")
+	task.wait(3)
+end
