@@ -1,0 +1,200 @@
+local ServerScriptService = script.Parent
+
+local function optional(name: string)
+	local m = ServerScriptService:FindFirstChild(name)
+	return m and require(m) or nil
+end
+
+-- all the events that happen
+local Fog = optional("FogService")
+local Tsunami = optional("TsunamiService")
+local Tornado = optional("TornadoService")
+local BlackHole = optional("BlackHoleService")
+local Mammoth = optional("MammothService")
+local Dragon = optional("DragonService")
+
+for _, service in ipairs({ Tsunami, Tornado, BlackHole, Mammoth, Dragon }) do
+	if service and service.setAuto then
+		service.setAuto(false)
+	end
+end
+
+local HazardService = {}
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local warningRemote = ReplicatedStorage:FindFirstChild("HazardWarning") or Instance.new("RemoteEvent")
+warningRemote.Name = "HazardWarning"
+warningRemote.Parent = ReplicatedStorage
+
+function HazardService.announce(name: string)
+	warningRemote:FireAllClients(name)
+end
+
+-- adjust these
+local FIRST_DELAY = 10
+local EVERY = 10
+local FOG_DURATION = 10
+local TORNADOES = 2
+local TORNADO_GAP = 1.5
+local AVOID_REPEAT = true
+local WARN_LEAD = 1.5
+local WEIGHTS = {
+	fog = 1,
+	tsunami = 1,
+	tornadoes = 1,
+	blackHole = 1,
+	mammoth = 1,
+	dragon = 1,
+}
+
+local running = false
+local runId = 0
+local blackHoleUntil = 0
+
+if BlackHole then
+	BlackHole.Spawned:Connect(function(p)
+		blackHoleUntil = os.clock() + (p.duration or 16)
+	end)
+end
+
+local EVENTS = {}
+
+if Fog then
+	EVENTS.fog = function()
+		Fog.spawnNow(FOG_DURATION)
+	end
+end
+
+if Tsunami then
+	EVENTS.tsunami = function()
+		Tsunami.spawnNow()
+	end
+end
+
+if Tornado then
+	EVENTS.tornadoes = function(id: number)
+		for i = 1, TORNADOES do
+			task.delay((i - 1) * TORNADO_GAP, function()
+				if running and runId == id then
+					Tornado.spawnNow()
+				end
+			end)
+		end
+	end
+end
+
+if BlackHole then
+	EVENTS.blackHole = function()
+		BlackHole.spawnNow()
+	end
+end
+
+if Mammoth then
+	EVENTS.mammoth = function()
+		task.spawn(Mammoth.spawnNow)
+	end
+end
+
+if Dragon then
+	EVENTS.dragon = function()
+		task.spawn(Dragon.spawnNow)
+	end
+end
+
+local function pickEvent(last: string?): string?
+	local pool, total = {}, 0
+	for name, weight in pairs(WEIGHTS) do
+		if weight > 0 and EVENTS[name] then
+			local blocked = (AVOID_REPEAT and name == last) or (name == "blackHole" and os.clock() < blackHoleUntil) or (name == "mammoth" and Mammoth ~= nil and Mammoth.isActive()) or (name == "dragon" and Dragon ~= nil and Dragon.isActive())
+			if not blocked then
+				table.insert(pool, { name = name, weight = weight })
+				total += weight
+			end
+		end
+	end
+	if total <= 0 then
+		return nil
+	end
+	local roll = math.random() * total
+	for _, entry in ipairs(pool) do
+		roll -= entry.weight
+		if roll <= 0 then
+			return entry.name
+		end
+	end
+	return pool[#pool].name
+end
+
+local function waitFor(seconds: number, id: number): boolean
+	local t0 = os.clock()
+	while os.clock() - t0 < seconds do
+		if not running or runId ~= id then return false end
+		task.wait(0.2)
+	end
+	return running and runId == id
+end
+
+function HazardService.triggerNow(name: string?)
+	name = name or pickEvent(nil)
+	local fn = name and EVENTS[name]
+	if fn then
+		HazardService.announce(name)
+		fn(runId)
+	end
+	return name
+end
+
+function HazardService.start(map: Model, getPlayers: (() -> { Player })?, getLavaY: (() -> number)?)
+	HazardService.stop()
+	if not map then return end
+
+	for _, service in ipairs({ Tsunami, Tornado, BlackHole, Mammoth, Dragon }) do
+		if service then
+			service.start(map, getPlayers, getLavaY)
+		end
+	end
+
+	runId += 1
+	local myId = runId
+	running = true
+	blackHoleUntil = 0
+	task.spawn(function()
+		if not waitFor(FIRST_DELAY, myId) then return end
+		local last = nil
+		while running and runId == myId do
+			local t0 = os.clock()
+			local name = pickEvent(last)
+			if name then
+				last = name
+				HazardService.announce(name)
+				if WARN_LEAD > 0 and not waitFor(WARN_LEAD, myId) then return end
+				EVENTS[name](myId)
+			end
+			if not waitFor(math.max(0, EVERY - (os.clock() - t0)), myId) then return end
+		end
+	end)
+end
+
+function HazardService.freeze()
+	running = false
+	runId += 1
+	if Fog then Fog.stop() end
+	if Tsunami then Tsunami.freeze() end
+	if Tornado then Tornado.freeze() end
+	if BlackHole then BlackHole.freeze() end
+	if Mammoth then Mammoth.freeze() end
+	if Dragon then Dragon.freeze() end
+end
+
+function HazardService.stop()
+	running = false
+	runId += 1
+	if Fog then Fog.stop() end
+	if Tsunami then Tsunami.stop() end
+	if Tornado then Tornado.stop() end
+	if BlackHole then BlackHole.stop() end
+	if Mammoth then Mammoth.stop() end
+	if Dragon then Dragon.stop() end
+end
+
+return HazardService
