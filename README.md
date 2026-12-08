@@ -32,4 +32,4 @@ My goal is to create an engaging and replayable survival experience for the Robl
 Status
 Currently in development – almost done
 
-In the files below are some scripts i made which you can use in your game!
+In the files below are some scripts i made which you can use if you are making a game!
